@@ -1,16 +1,18 @@
 use axum::extract::ws::Message;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::Sender;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tokio_tungstenite::{connect_async, MaybeTlsStream};
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 use websocket_proxy::auth::Authentication;
@@ -18,6 +20,7 @@ use websocket_proxy::metrics::Metrics;
 use websocket_proxy::rate_limit::InMemoryRateLimit;
 use websocket_proxy::registry::Registry;
 use websocket_proxy::server::Server;
+use websocket_proxy::subscriber::DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE;
 
 struct TestHarness {
     received_messages: Arc<Mutex<HashMap<usize, Vec<String>>>>,
@@ -43,7 +46,7 @@ impl TestHarness {
     fn new_with_auth(addr: SocketAddr, auth: Option<Authentication>) -> TestHarness {
         let (sender, _) = broadcast::channel(5);
         let metrics = Arc::new(Metrics::default());
-        let registry = Registry::new(sender.clone(), metrics.clone(), false, 120000);
+        let registry = Registry::new(sender.clone(), metrics.clone(), false, 120000, 10000);
         let app_rate_limits = if let Some(auth) = &auth {
             auth.get_rate_limits()
         } else {
@@ -63,6 +66,7 @@ impl TestHarness {
                 rate_limited,
                 auth,
                 "header".to_string(),
+                DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
             ),
             server_addr: addr,
             client_id_to_handle: HashMap::new(),
@@ -390,7 +394,7 @@ async fn test_ping_timeout_disconnects_client() {
 
     let (sender, _) = broadcast::channel(5);
     let metrics = Arc::new(Metrics::default());
-    let registry = Registry::new(sender.clone(), metrics.clone(), true, 1000);
+    let registry = Registry::new(sender.clone(), metrics.clone(), true, 1000, 10000);
     let rate_limited = Arc::new(InMemoryRateLimit::new(3, 10, HashMap::new()));
 
     let mut harness = TestHarness {
@@ -405,6 +409,7 @@ async fn test_ping_timeout_disconnects_client() {
             rate_limited,
             None,
             "header".to_string(),
+            DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
         ),
         server_addr: addr,
         client_id_to_handle: HashMap::new(),
@@ -420,6 +425,95 @@ async fn test_ping_timeout_disconnects_client() {
 
     harness.sender.send(Message::Ping(vec![].into())).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(harness.sender.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn test_client_data_frame_disconnects_client() {
+    let addr = TestHarness::alloc_port().await;
+    let mut harness = TestHarness::new(addr);
+    harness.start_server().await;
+
+    let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    ws_stream
+        .send(TungsteniteMessage::Text("hello".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(harness.sender.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn test_oversized_client_frame_disconnects_client() {
+    let addr = TestHarness::alloc_port().await;
+    let mut harness = TestHarness::new(addr);
+    harness.start_server().await;
+
+    let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    // A masked binary frame header declaring a 16 MiB payload, with no payload following it.
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&(16u64 << 20).to_be_bytes());
+    header.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    match ws_stream.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream.write_all(&header).await.unwrap(),
+        _ => unreachable!(),
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(harness.sender.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn test_write_timeout_disconnects_stalled_client() {
+    let addr = TestHarness::alloc_port().await;
+
+    let (sender, _) = broadcast::channel(5);
+    let metrics = Arc::new(Metrics::default());
+    let registry = Registry::new(sender.clone(), metrics.clone(), false, 120000, 200);
+    let rate_limited = Arc::new(InMemoryRateLimit::new(3, 10, HashMap::new()));
+
+    let mut harness = TestHarness {
+        received_messages: Arc::new(Mutex::new(HashMap::new())),
+        clients_failed_to_connect: Arc::new(Mutex::new(HashMap::new())),
+        current_client_id: 0,
+        cancel_token: CancellationToken::new(),
+        server: Server::new(
+            addr,
+            registry,
+            metrics,
+            rate_limited,
+            None,
+            "header".to_string(),
+            DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+        ),
+        server_addr: addr,
+        client_id_to_handle: HashMap::new(),
+        sender,
+    };
+
+    harness.start_server().await;
+
+    let _client_id = harness.connect_unresponsive_client();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    // The client never reads, so once the socket buffers fill the send blocks until it times out.
+    let payload = vec![0u8; 1 << 20];
+    for _ in 0..100 {
+        if harness.sender.receiver_count() == 0 {
+            break;
+        }
+        let _ = harness.sender.send(Message::Binary(payload.clone().into()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     assert_eq!(harness.sender.receiver_count(), 0);
 }

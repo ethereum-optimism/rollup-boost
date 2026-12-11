@@ -16,6 +16,18 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+/// Clients are only expected to send control frames (pong/close), whose payload RFC 6455 caps at
+/// 125 bytes. Anything larger is rejected as soon as the frame header is parsed.
+const CLIENT_MAX_FRAME_SIZE: usize = 128;
+const CLIENT_MAX_MESSAGE_SIZE: usize = 128;
+
+/// The codec zero-fills the entire read buffer on every socket read, so this bounds both the
+/// per-connection memory and the CPU cost of a client trickling bytes.
+const CLIENT_READ_BUFFER_SIZE: usize = 4 * 1024;
+
+/// Headroom on top of the largest outbound message for the frame header and compression overhead.
+const CLIENT_WRITE_BUFFER_HEADROOM: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct ServerState {
     registry: Registry,
@@ -23,6 +35,7 @@ struct ServerState {
     metrics: Arc<Metrics>,
     auth: Authentication,
     ip_addr_http_header: String,
+    client_max_write_buffer_size: usize,
 }
 
 #[derive(Clone)]
@@ -33,9 +46,12 @@ pub struct Server {
     metrics: Arc<Metrics>,
     ip_addr_http_header: String,
     authentication: Option<Authentication>,
+    client_max_write_buffer_size: usize,
 }
 
 impl Server {
+    /// `max_outbound_message_size` is the largest message that will be broadcast to clients, i.e.
+    /// the upstream max message size. The client write buffer is capped just above it.
     pub fn new(
         listen_addr: SocketAddr,
         registry: Registry,
@@ -43,6 +59,7 @@ impl Server {
         rate_limiter: Arc<dyn RateLimit>,
         authentication: Option<Authentication>,
         ip_addr_http_header: String,
+        max_outbound_message_size: usize,
     ) -> Self {
         Self {
             listen_addr,
@@ -51,6 +68,8 @@ impl Server {
             metrics,
             authentication,
             ip_addr_http_header,
+            client_max_write_buffer_size: max_outbound_message_size
+                .saturating_add(CLIENT_WRITE_BUFFER_HEADROOM),
         }
     }
 
@@ -74,6 +93,7 @@ impl Server {
                 .clone()
                 .unwrap_or_else(Authentication::none),
             ip_addr_http_header: self.ip_addr_http_header.clone(),
+            client_max_write_buffer_size: self.client_max_write_buffer_size,
         });
 
         let listener = tokio::net::TcpListener::bind(self.listen_addr)
@@ -162,17 +182,23 @@ fn websocket_handler(
         }
     };
 
-    ws.on_failed_upgrade(move |e: Error| {
-        info!(
-            message = "failed to upgrade connection",
-            error = e.to_string(),
-            client = addr.to_string()
-        )
-    })
-    .on_upgrade(async move |socket| {
-        let client = ClientConnection::new(client_addr, ticket, socket);
-        state.registry.subscribe(client).await;
-    })
+    // Every send is flushed, so outbound data does not need to be batched in the write buffer.
+    ws.read_buffer_size(CLIENT_READ_BUFFER_SIZE)
+        .max_frame_size(CLIENT_MAX_FRAME_SIZE)
+        .max_message_size(CLIENT_MAX_MESSAGE_SIZE)
+        .write_buffer_size(0)
+        .max_write_buffer_size(state.client_max_write_buffer_size)
+        .on_failed_upgrade(move |e: Error| {
+            info!(
+                message = "failed to upgrade connection",
+                error = e.to_string(),
+                client = addr.to_string()
+            )
+        })
+        .on_upgrade(async move |socket| {
+            let client = ClientConnection::new(client_addr, ticket, socket);
+            state.registry.subscribe(client).await;
+        })
 }
 
 fn extract_addr(header: &HeaderValue, fallback: IpAddr) -> IpAddr {

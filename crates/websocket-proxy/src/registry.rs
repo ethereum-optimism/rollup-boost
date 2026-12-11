@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Sender;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, timeout, Duration};
 use tracing::{debug, info, trace, warn};
 
 #[derive(Clone)]
@@ -16,6 +16,7 @@ pub struct Registry {
     metrics: Arc<Metrics>,
     ping_enabled: bool,
     pong_timeout_ms: u64,
+    write_timeout: Duration,
 }
 
 impl Registry {
@@ -24,12 +25,14 @@ impl Registry {
         metrics: Arc<Metrics>,
         ping_enabled: bool,
         pong_timeout_ms: u64,
+        write_timeout_ms: u64,
     ) -> Self {
         Self {
             sender,
             metrics,
             ping_enabled,
             pong_timeout_ms,
+            write_timeout: Duration::from_millis(write_timeout_ms),
         }
     }
 
@@ -51,14 +54,26 @@ impl Registry {
                 broadcast_result = receiver.recv() => {
                     match broadcast_result {
                         Ok(msg) => {
-                            if let Err(e) = ws_sender.send(msg.clone()).await {
-                                warn!(
-                                    message = "failed to send data to client",
-                                    client = client_id,
-                                    error = e.to_string()
-                                );
-                                metrics.failed_messages.increment(1);
-                                break;
+                            match timeout(self.write_timeout, ws_sender.send(msg.clone())).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    warn!(
+                                        message = "failed to send data to client",
+                                        client = client_id,
+                                        error = e.to_string()
+                                    );
+                                    metrics.failed_messages.increment(1);
+                                    break;
+                                }
+                                Err(_) => {
+                                    debug!(
+                                        message = "client write timed out, disconnecting",
+                                        client = client_id
+                                    );
+                                    metrics.failed_messages.increment(1);
+                                    metrics.client_write_timeout_disconnects.increment(1);
+                                    break;
+                                }
                             }
                             trace!(message = "message sent to client", client = client_id);
                             metrics.record_message_sent(&msg);
@@ -116,6 +131,15 @@ impl Registry {
                             }
                             Some(Ok(Message::Close(_))) => {
                                 trace!(message = "received close from client", client = client_id);
+                                let _ = disconnect_client_tx.send(());
+                                return;
+                            }
+                            Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                                debug!(
+                                    message = "client sent a data frame, disconnecting",
+                                    client = client_id
+                                );
+                                metrics.client_protocol_violation_disconnects.increment(1);
                                 let _ = disconnect_client_tx.send(());
                                 return;
                             }

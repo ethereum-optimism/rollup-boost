@@ -20,7 +20,10 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use subscriber::{SubscriberOptions, WebsocketSubscriber};
+use subscriber::{
+    SubscriberOptions, WebsocketSubscriber, DEFAULT_UPSTREAM_MAX_FRAME_SIZE,
+    DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
 use tokio::time::interval;
@@ -126,6 +129,14 @@ struct Args {
     #[arg(long, env, default_value = "4000")]
     subscriber_pong_timeout_ms: u64,
 
+    /// Maximum size in bytes of a message received from upstream servers
+    #[arg(long, env, default_value_t = DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE)]
+    subscriber_max_message_size: usize,
+
+    /// Maximum size in bytes of a single frame received from upstream servers
+    #[arg(long, env, default_value_t = DEFAULT_UPSTREAM_MAX_FRAME_SIZE)]
+    subscriber_max_frame_size: usize,
+
     #[arg(
         long,
         env,
@@ -164,6 +175,14 @@ struct Args {
         help = "Timeout in milliseconds to wait for pong response from clients"
     )]
     client_pong_timeout_ms: u64,
+
+    #[arg(
+        long,
+        env,
+        default_value = "10000",
+        help = "Timeout in milliseconds for a message to be written to a client before it is disconnected"
+    )]
+    client_write_timeout_ms: u64,
 }
 
 #[tokio::main]
@@ -284,7 +303,9 @@ async fn main() {
             .with_ping_interval(Duration::from_millis(args.subscriber_ping_interval_ms))
             .with_pong_timeout(Duration::from_millis(args.subscriber_pong_timeout_ms))
             .with_backoff_initial_interval(Duration::from_millis(500))
-            .with_initial_grace_period(Duration::from_secs(5));
+            .with_initial_grace_period(Duration::from_secs(5))
+            .with_max_message_size(args.subscriber_max_message_size)
+            .with_max_frame_size(args.subscriber_max_frame_size);
 
         let mut subscriber =
             WebsocketSubscriber::new(uri_clone.clone(), listener_clone, metrics_clone, options);
@@ -337,6 +358,7 @@ async fn main() {
         metrics.clone(),
         args.client_ping_enabled,
         args.client_pong_timeout_ms,
+        args.client_write_timeout_ms,
     );
 
     let app_rate_limits = if let Some(auth) = &authentication {
@@ -390,6 +412,7 @@ async fn main() {
         rate_limiter,
         authentication,
         args.ip_addr_http_header,
+        args.subscriber_max_message_size,
     );
     let server_task = server.listen(token.clone());
 
