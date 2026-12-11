@@ -41,7 +41,7 @@
 - `--subscriber-max-interval-ms <MS>`: Maximum backoff allowed for upstream connections in milliseconds (default: 20000)
 - `--subscriber-ping-interval-ms <MS>`: Interval in milliseconds between ping messages sent to upstream servers to detect unresponsive connections (default: 2000)
 - `--subscriber-pong-timeout-ms <MS>`: Timeout in milliseconds to wait for pong responses from upstream servers before considering the connection dead (default: 4000)
-- `--subscriber-max-message-size <BYTES>`: Maximum size of a message received from upstream servers (default: 67108864)
+- `--subscriber-max-message-size <BYTES>`: Maximum size of a message received from upstream servers (default: 16777216)
 - `--subscriber-max-frame-size <BYTES>`: Maximum size of a single frame received from upstream servers (default: 16777216)
 
 ### Client Health Checks
@@ -50,5 +50,7 @@
 - `--client-ping-interval-ms <MS>`: Interval in milliseconds to send ping messages to clients (default: 15000)
 - `--client-pong-timeout-ms <MS>`: Timeout in milliseconds to wait for pong response from clients (default: 30000)
 - `--client-write-timeout-ms <MS>`: Timeout in milliseconds for a message to be written to a client before it is disconnected (default: 10000)
+- `--client-max-write-buffer-size <BYTES>`: Maximum size of a client's write buffer. Must fit the largest broadcast message (`--subscriber-max-message-size` plus 64 KiB), otherwise clients are disconnected when it is sent (default: 16842752)
+- `--client-max-pings-per-second <N>`: Maximum number of pings a client may send per second before it is disconnected, 0 disables the limit (default: 10)
 
-Clients are only expected to send control frames (pong/close). Frames and messages from clients larger than 128 bytes are rejected, and a client that sends a text or binary message is disconnected.
+Clients are only expected to send control frames (ping/pong/close). Frames and messages from clients larger than 128 bytes are rejected and the client is disconnected. Smaller text or binary messages, such as application-level heartbeats, are ignored.

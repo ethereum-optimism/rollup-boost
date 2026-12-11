@@ -52,8 +52,11 @@ pub struct Metrics {
     #[metric(describe = "Count of clients disconnected because a write did not complete in time")]
     pub client_write_timeout_disconnects: Counter,
 
-    #[metric(describe = "Count of clients disconnected for sending a text or binary frame")]
-    pub client_protocol_violation_disconnects: Counter,
+    #[metric(describe = "Count of clients disconnected for exceeding the ping rate limit")]
+    pub client_ping_rate_disconnects: Counter,
+
+    #[metric(describe = "Count of text or binary frames received from clients and ignored")]
+    pub client_data_frames_ignored: Counter,
 }
 
 fn get_message_size(msg: &Message) -> u64 {

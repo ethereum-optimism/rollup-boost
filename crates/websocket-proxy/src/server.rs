@@ -3,6 +3,7 @@ use crate::client::ClientConnection;
 use crate::metrics::Metrics;
 use crate::rate_limit::{RateLimit, RateLimitError};
 use crate::registry::Registry;
+use crate::subscriber::DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -26,7 +27,12 @@ const CLIENT_MAX_MESSAGE_SIZE: usize = 128;
 const CLIENT_READ_BUFFER_SIZE: usize = 4 * 1024;
 
 /// Headroom on top of the largest outbound message for the frame header and compression overhead.
-const CLIENT_WRITE_BUFFER_HEADROOM: usize = 64 * 1024;
+pub const CLIENT_WRITE_BUFFER_HEADROOM: usize = 64 * 1024;
+
+/// Fits a broadcast of the default upstream max message size. A broadcast that does not fit in a
+/// client's write buffer fails with `WriteBufferFull` and disconnects that client.
+pub const DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE: usize =
+    DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE + CLIENT_WRITE_BUFFER_HEADROOM;
 
 #[derive(Clone)]
 struct ServerState {
@@ -50,8 +56,6 @@ pub struct Server {
 }
 
 impl Server {
-    /// `max_outbound_message_size` is the largest message that will be broadcast to clients, i.e.
-    /// the upstream max message size. The client write buffer is capped just above it.
     pub fn new(
         listen_addr: SocketAddr,
         registry: Registry,
@@ -59,7 +63,7 @@ impl Server {
         rate_limiter: Arc<dyn RateLimit>,
         authentication: Option<Authentication>,
         ip_addr_http_header: String,
-        max_outbound_message_size: usize,
+        client_max_write_buffer_size: usize,
     ) -> Self {
         Self {
             listen_addr,
@@ -68,8 +72,7 @@ impl Server {
             metrics,
             authentication,
             ip_addr_http_header,
-            client_max_write_buffer_size: max_outbound_message_size
-                .saturating_add(CLIENT_WRITE_BUFFER_HEADROOM),
+            client_max_write_buffer_size,
         }
     }
 

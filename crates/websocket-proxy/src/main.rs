@@ -13,8 +13,8 @@ use dotenvy::dotenv;
 use metrics::Metrics;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use rate_limit::{InMemoryRateLimit, RateLimit, RedisRateLimit};
-use registry::Registry;
-use server::Server;
+use registry::{Registry, DEFAULT_MAX_CLIENT_PINGS_PER_SECOND};
+use server::{Server, CLIENT_WRITE_BUFFER_HEADROOM, DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -183,6 +183,15 @@ struct Args {
         help = "Timeout in milliseconds for a message to be written to a client before it is disconnected"
     )]
     client_write_timeout_ms: u64,
+
+    /// Maximum size in bytes of a client's write buffer. Must fit the largest broadcast message,
+    /// otherwise clients are disconnected when it is sent
+    #[arg(long, env, default_value_t = DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE)]
+    client_max_write_buffer_size: usize,
+
+    /// Maximum number of pings a client may send per second before it is disconnected. 0 disables the limit
+    #[arg(long, env, default_value_t = DEFAULT_MAX_CLIENT_PINGS_PER_SECOND)]
+    client_max_pings_per_second: u32,
 }
 
 #[tokio::main]
@@ -359,7 +368,19 @@ async fn main() {
         args.client_ping_enabled,
         args.client_pong_timeout_ms,
         args.client_write_timeout_ms,
-    );
+    )
+    .with_max_client_pings_per_second(args.client_max_pings_per_second);
+
+    let max_broadcast_size = args
+        .subscriber_max_message_size
+        .saturating_add(CLIENT_WRITE_BUFFER_HEADROOM);
+    if args.client_max_write_buffer_size < max_broadcast_size {
+        warn!(
+            message = "client write buffer is smaller than the largest upstream message; clients will be disconnected when a larger message is broadcast",
+            client_max_write_buffer_size = args.client_max_write_buffer_size,
+            subscriber_max_message_size = args.subscriber_max_message_size
+        );
+    }
 
     let app_rate_limits = if let Some(auth) = &authentication {
         auth.get_rate_limits()
@@ -412,7 +433,7 @@ async fn main() {
         rate_limiter,
         authentication,
         args.ip_addr_http_header,
-        args.subscriber_max_message_size,
+        args.client_max_write_buffer_size,
     );
     let server_task = server.listen(token.clone());
 

@@ -18,9 +18,8 @@ use tracing::error;
 use websocket_proxy::auth::Authentication;
 use websocket_proxy::metrics::Metrics;
 use websocket_proxy::rate_limit::InMemoryRateLimit;
-use websocket_proxy::registry::Registry;
-use websocket_proxy::server::Server;
-use websocket_proxy::subscriber::DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE;
+use websocket_proxy::registry::{Registry, DEFAULT_MAX_CLIENT_PINGS_PER_SECOND};
+use websocket_proxy::server::{Server, DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE};
 
 struct TestHarness {
     received_messages: Arc<Mutex<HashMap<usize, Vec<String>>>>,
@@ -66,7 +65,7 @@ impl TestHarness {
                 rate_limited,
                 auth,
                 "header".to_string(),
-                DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+                DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE,
             ),
             server_addr: addr,
             client_id_to_handle: HashMap::new(),
@@ -409,7 +408,7 @@ async fn test_ping_timeout_disconnects_client() {
             rate_limited,
             None,
             "header".to_string(),
-            DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+            DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE,
         ),
         server_addr: addr,
         client_id_to_handle: HashMap::new(),
@@ -430,7 +429,7 @@ async fn test_ping_timeout_disconnects_client() {
 }
 
 #[tokio::test]
-async fn test_client_data_frame_disconnects_client() {
+async fn test_client_data_frame_is_ignored() {
     let addr = TestHarness::alloc_port().await;
     let mut harness = TestHarness::new(addr);
     harness.start_server().await;
@@ -440,9 +439,50 @@ async fn test_client_data_frame_disconnects_client() {
     assert_eq!(harness.sender.receiver_count(), 1);
 
     ws_stream
-        .send(TungsteniteMessage::Text("hello".into()))
+        .send(TungsteniteMessage::Text("ping".into()))
         .await
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    harness.send_messages(vec!["one"]);
+    let msg = tokio::time::timeout(Duration::from_secs(1), ws_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.to_string(), "one");
+}
+
+#[tokio::test]
+async fn test_client_ping_flood_disconnects_client() {
+    let addr = TestHarness::alloc_port().await;
+    let mut harness = TestHarness::new(addr);
+    harness.start_server().await;
+
+    let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    for _ in 0..DEFAULT_MAX_CLIENT_PINGS_PER_SECOND {
+        ws_stream
+            .send(TungsteniteMessage::Ping(vec![0u8; 125].into()))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.sender.receiver_count(), 1);
+
+    // The client never reads, so every pong it triggers stays in the server's write buffer.
+    for _ in 0..DEFAULT_MAX_CLIENT_PINGS_PER_SECOND {
+        if ws_stream
+            .send(TungsteniteMessage::Ping(vec![0u8; 125].into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(harness.sender.receiver_count(), 0);
@@ -492,7 +532,7 @@ async fn test_write_timeout_disconnects_stalled_client() {
             rate_limited,
             None,
             "header".to_string(),
-            DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+            DEFAULT_CLIENT_MAX_WRITE_BUFFER_SIZE,
         ),
         server_addr: addr,
         client_id_to_handle: HashMap::new(),

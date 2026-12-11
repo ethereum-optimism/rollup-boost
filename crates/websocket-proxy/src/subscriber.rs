@@ -14,7 +14,7 @@ use tokio_util::bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, trace, warn};
 
-pub const DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE: usize = 64 << 20;
+pub const DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE: usize = 16 << 20;
 pub const DEFAULT_UPSTREAM_MAX_FRAME_SIZE: usize = 16 << 20;
 const UPSTREAM_MAX_WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
