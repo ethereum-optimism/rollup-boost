@@ -6,12 +6,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::select;
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Error::ConnectionClosed;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, tungstenite::Error};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Error};
 use tokio_util::bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, trace, warn};
+
+pub const DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE: usize = 16 << 20;
+pub const DEFAULT_UPSTREAM_MAX_FRAME_SIZE: usize = 16 << 20;
+const UPSTREAM_MAX_WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SubscriberOptions {
@@ -20,9 +25,30 @@ pub struct SubscriberOptions {
     pub ping_interval: Duration,
     pub pong_timeout: Duration,
     pub initial_grace_period: Duration,
+    pub max_message_size: usize,
+    pub max_frame_size: usize,
 }
 
 impl SubscriberOptions {
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = max_message_size;
+        self
+    }
+
+    pub fn with_max_frame_size(mut self, max_frame_size: usize) -> Self {
+        self.max_frame_size = max_frame_size;
+        self
+    }
+
+    fn websocket_config(&self) -> WebSocketConfig {
+        // Only pings and pongs are ever written upstream.
+        WebSocketConfig::default()
+            .max_message_size(Some(self.max_message_size))
+            .max_frame_size(Some(self.max_frame_size))
+            .write_buffer_size(0)
+            .max_write_buffer_size(UPSTREAM_MAX_WRITE_BUFFER_SIZE)
+    }
+
     pub fn with_max_backoff_interval(mut self, max_backoff_interval: Duration) -> Self {
         self.max_backoff_interval = max_backoff_interval;
         self
@@ -57,6 +83,8 @@ impl Default for SubscriberOptions {
             ping_interval: Duration::from_millis(2000),
             pong_timeout: Duration::from_millis(4000),
             initial_grace_period: Duration::from_secs(5),
+            max_message_size: DEFAULT_UPSTREAM_MAX_MESSAGE_SIZE,
+            max_frame_size: DEFAULT_UPSTREAM_MAX_FRAME_SIZE,
         }
     }
 }
@@ -156,7 +184,8 @@ where
 
         self.metrics.upstream_connection_attempts.increment(1);
 
-        let (ws_stream, _) = match connect_async(&self.uri).await {
+        let config = self.options.websocket_config();
+        let (ws_stream, _) = match connect_async_with_config(&self.uri, Some(config), false).await {
             Ok(connection) => {
                 self.metrics.upstream_connection_successes.increment(1);
                 connection
@@ -472,6 +501,49 @@ mod tests {
 
         shutdown.cancel();
         let _ = timeout(Duration::from_secs(1), subscriber_task).await;
+    }
+
+    #[tokio::test]
+    async fn test_upstream_message_over_limit_is_rejected() {
+        let server = MockServer::new().await;
+
+        let received_messages = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received_messages.clone();
+        let listener = move |data: String| {
+            received_clone.lock().unwrap().push(data);
+        };
+
+        let options = SubscriberOptions::default()
+            .with_backoff_initial_interval(Duration::from_millis(100))
+            .with_max_message_size(64)
+            .with_max_frame_size(64);
+
+        let mut subscriber = WebsocketSubscriber::new(
+            server.uri(),
+            listener,
+            Arc::new(Metrics::default()),
+            options,
+        );
+
+        let token = CancellationToken::new();
+        let token_clone = token.clone();
+        let task = tokio::spawn(async move {
+            subscriber.run(token_clone).await;
+        });
+
+        sleep(Duration::from_millis(200)).await;
+        let _ = server.send_message(&"x".repeat(65)).await;
+
+        // The oversized message drops the connection; the subscriber reconnects after backoff.
+        sleep(Duration::from_millis(500)).await;
+        let _ = server.send_message("ok").await;
+        sleep(Duration::from_millis(200)).await;
+
+        token.cancel();
+        let _ = timeout(Duration::from_secs(1), task).await;
+        server.shutdown().await;
+
+        assert_eq!(*received_messages.lock().unwrap(), vec!["ok".to_string()]);
     }
 
     #[tokio::test]

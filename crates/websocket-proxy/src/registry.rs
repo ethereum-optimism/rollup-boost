@@ -7,8 +7,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Sender;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, timeout, Duration};
 use tracing::{debug, info, trace, warn};
+
+/// Every client ping queues a pong in the write buffer, which only drains if the client reads,
+/// so pings are rate limited to stop a non-reading client from growing the buffer.
+pub const DEFAULT_MAX_CLIENT_PINGS_PER_SECOND: u32 = 10;
+const PING_RATE_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Registry {
@@ -16,6 +21,8 @@ pub struct Registry {
     metrics: Arc<Metrics>,
     ping_enabled: bool,
     pong_timeout_ms: u64,
+    write_timeout: Duration,
+    max_client_pings_per_second: u32,
 }
 
 impl Registry {
@@ -24,13 +31,22 @@ impl Registry {
         metrics: Arc<Metrics>,
         ping_enabled: bool,
         pong_timeout_ms: u64,
+        write_timeout_ms: u64,
     ) -> Self {
         Self {
             sender,
             metrics,
             ping_enabled,
             pong_timeout_ms,
+            write_timeout: Duration::from_millis(write_timeout_ms),
+            max_client_pings_per_second: DEFAULT_MAX_CLIENT_PINGS_PER_SECOND,
         }
+    }
+
+    /// `0` disables the limit.
+    pub fn with_max_client_pings_per_second(mut self, max_client_pings_per_second: u32) -> Self {
+        self.max_client_pings_per_second = max_client_pings_per_second;
+        self
     }
 
     pub async fn subscribe(&self, client: ClientConnection) {
@@ -51,14 +67,25 @@ impl Registry {
                 broadcast_result = receiver.recv() => {
                     match broadcast_result {
                         Ok(msg) => {
-                            if let Err(e) = ws_sender.send(msg.clone()).await {
-                                warn!(
-                                    message = "failed to send data to client",
-                                    client = client_id,
-                                    error = e.to_string()
-                                );
-                                metrics.failed_messages.increment(1);
-                                break;
+                            match timeout(self.write_timeout, ws_sender.send(msg.clone())).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    warn!(
+                                        message = "failed to send data to client",
+                                        client = client_id,
+                                        error = e.to_string()
+                                    );
+                                    metrics.failed_messages.increment(1);
+                                    break;
+                                }
+                                Err(_) => {
+                                    debug!(
+                                        message = "client write timed out, disconnecting",
+                                        client = client_id
+                                    );
+                                    metrics.client_write_timeout_disconnects.increment(1);
+                                    break;
+                                }
                             }
                             trace!(message = "message sent to client", client = client_id);
                             metrics.record_message_sent(&msg);
@@ -96,11 +123,14 @@ impl Registry {
     ) -> tokio::task::JoinHandle<()> {
         let ping_enabled = self.ping_enabled;
         let pong_timeout_ms = self.pong_timeout_ms;
+        let max_client_pings_per_second = self.max_client_pings_per_second;
         let metrics = self.metrics.clone();
 
         tokio::spawn(async move {
             let mut ws_receiver = ws_receiver;
             let mut last_pong = Instant::now();
+            let mut ping_window_start = Instant::now();
+            let mut pings_in_window = 0u32;
             let mut timeout_checker = interval(Duration::from_millis(pong_timeout_ms / 4));
             let pong_timeout = Duration::from_millis(pong_timeout_ms);
 
@@ -119,6 +149,28 @@ impl Registry {
                                 let _ = disconnect_client_tx.send(());
                                 return;
                             }
+                            Some(Ok(Message::Ping(_))) => {
+                                if ping_window_start.elapsed() >= PING_RATE_WINDOW {
+                                    ping_window_start = Instant::now();
+                                    pings_in_window = 0;
+                                }
+                                pings_in_window += 1;
+                                if max_client_pings_per_second > 0
+                                    && pings_in_window > max_client_pings_per_second
+                                {
+                                    debug!(
+                                        message = "client exceeded ping rate limit, disconnecting",
+                                        client = client_id
+                                    );
+                                    metrics.client_ping_rate_disconnects.increment(1);
+                                    let _ = disconnect_client_tx.send(());
+                                    return;
+                                }
+                            }
+                            Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                                trace!(message = "ignoring data frame from client", client = client_id);
+                                metrics.client_data_frames_ignored.increment(1);
+                            }
                             Some(Err(e)) => {
                                 trace!(
                                     message = "error receiving from client",
@@ -133,7 +185,6 @@ impl Registry {
                                 let _ = disconnect_client_tx.send(());
                                 return;
                             }
-                            _ => {}
                         }
                     }
 
